@@ -22,6 +22,7 @@ rustc-hash = { workspace = true }
 fearless_simd = { workspace = true }
 
 [features]
+multithreading = ["vello_cpu/multithreading"]
 default = ["embed-fonts", "embed-cmaps"]
 embed-fonts = ["hayro-interpret/embed-fonts"]
 # Embed the 61 predefined cmaps into the binary. Adds about ~250KB of brotli-encoded data.

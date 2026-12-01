@@ -69,7 +69,7 @@ mod paint;
 mod path;
 mod tiling;
 
-type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
+use glyph::OutlineCache;
 
 pub(crate) struct GlobalState {
     level: Level,
@@ -81,10 +81,15 @@ pub(crate) struct GlobalState {
     aliasing_threshold: Option<u8>,
     hinting: bool,
     glyph_caching: bool,
+    cull_glyphs: bool,
 }
 
 impl GlobalState {
-    pub(crate) fn new(cache: &RenderCache<'_>, settings: &RenderSettings) -> Self {
+    pub(crate) fn new(
+        cache: &RenderCache<'_>,
+        settings: &RenderSettings,
+        cull_glyphs: bool,
+    ) -> Self {
         Self {
             level: Level::new(),
             outline_cache: cache.outline_cache.clone(),
@@ -95,6 +100,7 @@ impl GlobalState {
             aliasing_threshold: settings.aliasing_threshold,
             hinting: settings.hinting,
             glyph_caching: settings.glyph_caching,
+            cull_glyphs,
         }
     }
 }
@@ -206,11 +212,16 @@ pub struct RenderCache<'a> {
 }
 
 impl<'a> RenderCache<'a> {
+    /// Share the interpreter cache with semantic extraction and vector recording.
+    pub fn interpreter_cache(&self) -> &InterpreterCache<'a> {
+        &self.interpreter_cache
+    }
+
     /// Create a new render cache.
     pub fn new() -> Self {
         Self {
             interpreter_cache: InterpreterCache::new(),
-            outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
+            outline_cache: Rc::new(RefCell::new(OutlineCache::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
             hinting_cache: HintingCache::new(),
         }
@@ -271,9 +282,13 @@ pub fn render<'a>(
     pixmap_settings: &PixmapSettings,
 ) -> Pixmap {
     let (width, height) = page.render_dimensions();
-    let mut ctx = RenderContext::new(
+    let mut ctx = RenderContext::new_with(
         (width * pixmap_settings.x_scale) as u16,
         (height * pixmap_settings.y_scale) as u16,
+        vello_cpu::RenderSettings {
+            num_threads: 0,
+            ..Default::default()
+        },
     );
     let transform = Affine::scale_non_uniform(
         pixmap_settings.x_scale as f64,
@@ -323,7 +338,12 @@ pub fn render_into<'a>(
     ctx.reset_filter_effect();
     ctx.set_aliasing_threshold(render_settings.aliasing_threshold);
 
-    let global = GlobalState::new(cache, render_settings);
+    let mapped_page = transform.transform_rect_bbox(page.intersected_crop_box().to_kurbo());
+    // Bounding-box checks pay for themselves on tiles, where most glyphs miss
+    // the target. Whole-page renders avoid the per-glyph bounds work.
+    let cull_glyphs = mapped_page.width() > target.width() * 1.25
+        || mapped_page.height() > target.height() * 1.25;
+    let global = GlobalState::new(cache, render_settings, cull_glyphs);
     let mut device = Renderer::new(ctx, &global);
     let crop_box = page.intersected_crop_box().to_kurbo();
     let [a, b, c, d, _, _] = transform.as_coeffs();

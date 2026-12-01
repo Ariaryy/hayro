@@ -11,7 +11,50 @@ use vello_cpu::{Image, ImageSource, PixelMetadata, Pixmap, Tint, TintMode};
 const SUBPIXEL_STEPS: f64 = 4.0;
 const MAX_CACHED_SIZE: f64 = 128.0;
 
-pub(crate) type GlyphCache = FxHashMap<GlyphKey, Option<Arc<CachedGlyph>>>;
+/// Insertion-ordered, byte-bounded bitmap cache. Entries referenced by an
+/// in-flight render remain alive through Arc after cache eviction.
+pub(crate) struct GlyphCache {
+    entries: FxHashMap<GlyphKey, Option<Arc<CachedGlyph>>>,
+    order: std::collections::VecDeque<(GlyphKey, usize)>,
+    bytes: usize,
+    budget: usize,
+}
+impl Default for GlyphCache {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            order: Default::default(),
+            bytes: 0,
+            budget: 8 * 1024 * 1024,
+        }
+    }
+}
+impl GlyphCache {
+    fn get(&self, key: &GlyphKey) -> Option<&Option<Arc<CachedGlyph>>> {
+        self.entries.get(key)
+    }
+    fn insert(&mut self, key: GlyphKey, glyph: Option<Arc<CachedGlyph>>) {
+        // Include an allowance for keys, hash slots, Arc and queue metadata,
+        // including empty glyphs; the budget measures estimated retained bytes.
+        let weight = 192
+            + glyph
+                .as_ref()
+                .map_or(0, |g| g.pixmap.data_as_u8_slice().len());
+        if weight > self.budget || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes + weight > self.budget {
+            let Some((old, bytes)) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&old);
+            self.bytes -= bytes;
+        }
+        self.entries.insert(key, glyph);
+        self.order.push_back((key, weight));
+        self.bytes += weight;
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphKey {
@@ -179,4 +222,40 @@ fn rasterize(outline: &BezPath, transform: Affine) -> Option<Option<CachedGlyph>
         x: x0 as i32,
         y: y0 as i32,
     }))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    fn key(glyph: u128) -> GlyphKey {
+        GlyphKey {
+            glyph,
+            hinted: false,
+            linear: [0; 4],
+            subpixel: 0,
+        }
+    }
+    #[test]
+    fn zoom_variants_and_empty_glyphs_remain_bounded() {
+        let mut cache = GlyphCache {
+            budget: 1024,
+            ..Default::default()
+        };
+        let glyph = Arc::new(CachedGlyph {
+            pixmap: Arc::new(Pixmap::new(8, 8)),
+            x: 0,
+            y: 0,
+        });
+        let weak = Arc::downgrade(&glyph);
+        cache.insert(key(0), Some(glyph.clone()));
+        for id in 1..1000 {
+            cache.insert(key(id), None);
+        }
+        assert!(cache.bytes <= cache.budget);
+        assert!(cache.get(&key(0)).is_none());
+        assert!(weak.upgrade().is_some(), "in-flight render owns its glyph");
+        drop(glyph);
+        assert!(weak.upgrade().is_none());
+        assert!(cache.get(&key(999)).is_some());
+    }
 }
